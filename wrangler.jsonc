@@ -1,9 +1,11 @@
 {
 // IMPORTANT: Must match your exact Worker name in Cloudflare
-// (the part before .<your-subdomain>.workers.dev)
+// (the part before ..workers.dev)
 "name": "library",
 "main": "worker.js",
 "compatibility_date": "2026-12-30",
+// Preserves dashboard-configured runtime variables across GitHub deploys
+"keep_vars": true,
 "assets": {
 "directory": ".",
 "binding": "ASSETS",
