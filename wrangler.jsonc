@@ -1,0 +1,13 @@
+{
+// IMPORTANT: Must match your exact Worker name in Cloudflare
+// (the part before .<your-subdomain>.workers.dev)
+"name": "library",
+"main": "worker.js",
+"compatibility_date": "2026-12-30",
+"assets": {
+"directory": ".",
+"binding": "ASSETS",
+// Ensures worker.js runs Patreon auth BEFORE serving any static files
+"run_worker_first": true
+}
+}
