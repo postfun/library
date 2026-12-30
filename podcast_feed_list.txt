@@ -1,0 +1,11 @@
+# Add one podcast URL per line — blank lines and lines starting with # are ignored.
+# Each entry appears on the Improv Podcasts shelf and opens its website link in a new tab.
+# Works with:
+#   - RSS / Atom feed URLs     (pulls cover art, title & the feed's website link)
+#   - Apple Podcasts URLs      (pulls cover art, title & the RSS website link)
+#   - Podcast website URLs     (auto-discovers RSS or uses the page preview)
+#   - Spotify show URLs        (pulls cover art, title & Spotify link)
+#
+# Examples (remove the # to activate, or delete and paste your own):
+# https://podcasts.apple.com/us/podcast/your-show/id123456789
+# https://feeds.example.com/podcast.rss

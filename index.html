@@ -122,7 +122,7 @@
       pointer-events: none;
     }
 
-    button:focus-visible, input:focus-visible {
+    button:focus-visible, input:focus-visible, a:focus-visible {
       outline: 2px solid var(--ink);
       outline-offset: 1px;
     }
@@ -130,7 +130,7 @@
     .hidden { display: none !important; }
 
     /* =====================================================================
-       SHELF VIEW (LIBRARY ARRAY)
+       SHELF VIEW (BOOKS + PODCASTS)
        ===================================================================== */
     #shelf-view {
       min-height: 100dvh;
@@ -206,7 +206,7 @@
       font-weight: 600;
     }
 
-    /* Responsive book shelf grid */
+    /* Responsive shelf layout */
     .shelf-main {
       flex: 1;
       width: 100%;
@@ -230,6 +230,8 @@
       border: 0;
       background: transparent;
       text-align: left;
+      text-decoration: none;
+      color: var(--ink);
       cursor: pointer;
       width: 100%;
       align-items: stretch;
@@ -347,9 +349,16 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 6px;
       font-family: var(--font-mono);
       font-size: 10px;
       color: var(--ink-muted);
+    }
+
+    .book-meta > span:first-child {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     .mini-progress {
@@ -365,6 +374,76 @@
       height: 100%;
       background: var(--ink);
       width: 0%;
+    }
+
+    /* Second shelf: Podcasts */
+    .podcast-shelf {
+      margin-top: clamp(32px, 6vw, 48px);
+    }
+
+    .section-header {
+      border-top: 1.5px solid var(--rule-strong);
+      border-bottom: 1px solid var(--rule);
+      padding: 10px 0;
+      margin-bottom: clamp(18px, 3.5vw, 26px);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .section-title {
+      margin: 0;
+      font-family: var(--font-heading);
+      font-size: clamp(18px, 3vw, 22px);
+      font-weight: 400;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+
+    .pod-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(clamp(124px, 34vw, 158px), 1fr));
+      gap: clamp(20px, 4vw, 30px) clamp(14px, 3vw, 26px);
+      align-items: start;
+    }
+
+    .pod-frame {
+      aspect-ratio: 1 / 1;
+      background: var(--paper-alt);
+    }
+
+    .pod-frame img {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      filter: grayscale(1) contrast(1.1);
+    }
+
+    html[data-theme="dark"] .pod-frame img {
+      filter: grayscale(1) contrast(1.08) brightness(0.86);
+    }
+
+    .pod-fallback {
+      padding: 12px;
+      text-align: center;
+      font-family: var(--font-heading);
+      font-size: 14px;
+      line-height: 1.2;
+      color: var(--ink);
+      text-transform: uppercase;
+      word-break: break-word;
+    }
+
+    .shelf-note {
+      grid-column: 1 / -1;
+      border: 1px solid var(--rule);
+      padding: 16px;
+      font-size: 12px;
+      color: var(--ink-muted);
+      line-height: 1.5;
     }
 
     .shelf-footer {
@@ -798,9 +877,9 @@
 </head>
 <body>
   <!-- =================================================================
-       VIEW 1: BOOK SHELF ARRAY
+       VIEW 1: BOOK & PODCAST SHELVES
        ================================================================= -->
-  <section id="shelf-view" aria-label="PDF Library">
+  <section id="shelf-view" aria-label="Library Shelves">
     <header class="shelf-header">
       <div class="shelf-brand">
         <h1 id="shelf-title" class="shelf-title">LIBRARY</h1>
@@ -808,7 +887,7 @@
       </div>
       <div class="shelf-actions">
         <button id="btn-shelf-theme" type="button" title="Toggle Dark Mode">Light</button>
-        <button id="btn-shelf-refresh" type="button" title="Reload Shelf">↻</button>
+        <button id="btn-shelf-refresh" type="button" title="Reload Shelves">↻</button>
       </div>
     </header>
 
@@ -818,7 +897,22 @@
     </div>
 
     <main class="shelf-main">
+      <!-- Shelf 1: PDFs -->
       <div id="shelf-grid" class="shelf-grid"></div>
+
+      <!-- Shelf 2: Podcasts (each opens its RSS website link in a new tab) -->
+      <section id="podcast-shelf" class="podcast-shelf" aria-label="Improv Podcasts">
+        <div class="section-header">
+          <div class="shelf-brand">
+            <h2 class="section-title">IMPROV PODCASTS</h2>
+            <span id="pod-count" class="shelf-meta"></span>
+          </div>
+          <div class="shelf-actions">
+            <button id="btn-pod-refresh" type="button" title="Refresh Podcasts">↻</button>
+          </div>
+        </div>
+        <div id="pod-grid" class="pod-grid"></div>
+      </section>
     </main>
 
     <footer class="shelf-footer">
@@ -925,7 +1019,8 @@
       },
       // Optional manual list of PDFs (used instead of GitHub API if populated):
       // Example: { id: "notes", title: "Field Notes", url: "https://raw.githubusercontent.com/..." }
-      books: []
+      books: [],
+      podcastsApiUrl: "/api/podcasts"
     };
 
     const PDFJS_WORKER = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
@@ -955,18 +1050,14 @@
 
     (function initCartaLut() {
       for (let i = 0; i < 256; i++) {
-        // Light mode: slight gamma darkening for razor-sharp serif strokes + clean paper clamp
         let t = i / 255;
         t = t >= 0.96 ? 1 : Math.pow(t, 1.18);
-        // Quantize to authentic 16 levels (4-bit E Ink Carta grayscale)
         const q = Math.round(t * 15) / 15;
         CARTA_LUT_R[i] = Math.round(INK_RGB[0] + (PAPER_RGB[0] - INK_RGB[0]) * q);
         CARTA_LUT_G[i] = Math.round(INK_RGB[1] + (PAPER_RGB[1] - INK_RGB[1]) * q);
         CARTA_LUT_B[i] = Math.round(INK_RGB[2] + (PAPER_RGB[2] - INK_RGB[2]) * q);
 
-        // Dark mode: slight gamma lift before inverting to reduce optical bloom on light glyphs
         let tDark = i / 255;
-        // Clamp >= 0.93 so the #f2f1eb backdrop (lum ~240) & off-white scans match #171715 cleanly
         tDark = tDark >= 0.93 ? 1 : Math.pow(tDark, 0.9);
         const qDark = 1 - Math.round(tDark * 15) / 15;
         CARTA_DARK_LUT_R[i] = Math.round(DARK_PAPER_RGB[0] + (DARK_INK_RGB[0] - DARK_PAPER_RGB[0]) * qDark);
@@ -975,11 +1066,6 @@
       }
     })();
 
-    /**
-     * Converts a rendered PDF canvas into authentic paper-blended grayscale.
-     * cartaMode = true applies 16-level quantization + contrast curve.
-     * darkMode = true inverts luminance into the matte dark e-ink palette.
-     */
     function applyEInkFilter(canvas, cartaMode, darkMode = state.darkMode) {
       const ctx = canvas.getContext("2d", { willReadFrequently: true });
       if (!ctx || canvas.width === 0 || canvas.height === 0) return;
@@ -987,20 +1073,17 @@
         const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
         const d = img.data;
         for (let i = 0; i < d.length; i += 4) {
-          // Rec. 709 luminance preserving crisp glyph anti-aliasing
           const lum = (d[i] * 54 + d[i + 1] * 183 + d[i + 2] * 19) >> 8;
           if (cartaMode) {
             d[i]     = darkMode ? CARTA_DARK_LUT_R[lum] : CARTA_LUT_R[lum];
             d[i + 1] = darkMode ? CARTA_DARK_LUT_G[lum] : CARTA_LUT_G[lum];
             d[i + 2] = darkMode ? CARTA_DARK_LUT_B[lum] : CARTA_LUT_B[lum];
           } else if (darkMode) {
-            // Normalize against paper luminance (240) so margins blend cleanly into #171715
             const inv = Math.max(0, 1 - lum / 240);
             d[i]     = Math.round(DARK_PAPER_RGB[0] + (DARK_INK_RGB[0] - DARK_PAPER_RGB[0]) * inv);
             d[i + 1] = Math.round(DARK_PAPER_RGB[1] + (DARK_INK_RGB[1] - DARK_PAPER_RGB[1]) * inv);
             d[i + 2] = Math.round(DARK_PAPER_RGB[2] + (DARK_INK_RGB[2] - DARK_PAPER_RGB[2]) * inv);
           } else {
-            // Soft paper-tinted continuous grayscale
             const t = lum / 255;
             d[i]     = Math.round(INK_RGB[0] + (PAPER_RGB[0] - INK_RGB[0]) * t);
             d[i + 1] = Math.round(INK_RGB[1] + (PAPER_RGB[1] - INK_RGB[1]) * t);
@@ -1009,7 +1092,6 @@
         }
         ctx.putImageData(img, 0, 0);
       } catch {
-        // Fallback if canvas ever becomes tainted by missing CORS headers
         canvas.style.filter = darkMode
           ? (cartaMode ? "grayscale(1) invert(0.91) contrast(1.12)" : "grayscale(1) invert(0.9)")
           : (cartaMode ? "grayscale(1) contrast(1.18) brightness(0.98)" : "grayscale(1)");
@@ -1037,7 +1119,7 @@
       isAnimating: false,
       thumbRunId: 0,
       activeRenderTask: null,
-      pageCache: new Map(),                   // LRU cache of offscreen canvases
+      pageCache: new Map(),
       scrollObserver: null,
       scrollTrackObserver: null,
       scrollTasks: new Map(),
@@ -1050,6 +1132,8 @@
       shelfTitle: document.getElementById("shelf-title"),
       shelfCount: document.getElementById("shelf-count"),
       shelfGrid: document.getElementById("shelf-grid"),
+      podCount: document.getElementById("pod-count"),
+      podGrid: document.getElementById("pod-grid"),
       shelfSource: document.getElementById("shelf-source"),
       shelfNotice: document.getElementById("shelf-notice"),
       shelfNoticeText: document.getElementById("shelf-notice-text"),
@@ -1128,6 +1212,16 @@
         .trim();
     }
 
+    function safeExternalUrl(raw) {
+      if (!raw) return "";
+      try {
+        const u = new URL(String(raw));
+        return u.protocol === "https:" || u.protocol === "http:" ? u.toString() : "";
+      } catch {
+        return "";
+      }
+    }
+
     function getProgress(bookId) {
       return store.get("eink_pos_" + bookId, null);
     }
@@ -1137,8 +1231,7 @@
     }
 
     /* =====================================================================
-       MINIMAL BUILT-IN PDF GENERATOR (FOR INSTANT ZERO-DEPENDENCY PREVIEW)
-       Used only if CONFIG.github owner/repo and CONFIG.books are blank.
+       MINIMAL BUILT-IN PDF GENERATOR (USED ONLY IF CONFIG.github IS BLANK)
        ===================================================================== */
     function pdfEsc(str) {
       return String(str).replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)");
@@ -1239,60 +1332,14 @@
         }),
         makePageStream("The Quiet Architecture of Ink", "I. Paper Without Backlight", [
           ["Electronic ink reflects ambient light rather than pushing", "photons into your eyes. When typography settles onto a", "matte alabaster surface, reading stops feeling like a", "session inside a software application."],
-          ["Try tapping the left or right margins to turn pages,", "or tap the center of this sheet to reveal the controls.", "Switching between Tap, Turn, and Scroll lets you choose", "instant page snaps, physical sliding sheets, or scrolling."],
-          ["Toggle Carta in the top bar to compare 16-level e-ink", "grayscale quantization against continuous tone output."]
-        ], 2, 4),
-        makePageStream("The Quiet Architecture of Ink", "II. Crisp Vector Edges", [
-          ["PDF documents carry exact mathematical glyph curves.", "Instead of scaling a blurry thumbnail, this viewer renders", "every page directly at supersampled device resolution", "before mapping luminance onto a warm charcoal ramp."],
-          ["Notice how pure white PDF margins vanish seamlessly", "into the surrounding matte screen rather than forming", "harsh bright rectangles around the block of prose."]
-        ], 3, 4),
-        makePageStream("The Quiet Architecture of Ink", "III. Hosting Your Own Files", [
-          ["Upload any PDF files to your public GitHub repository.", "Set owner, repo, path, and branch inside the CONFIG", "block at the top of the script in index.html before", "embedding the viewer on your Carrd site."],
-          ["Reading progress is stored locally per file so every", "visitor picks up exactly where they left off."]
-        ], 4, 4)
+          ["Try tapping the left or right margins to turn pages,", "or tap the center of this sheet to reveal the controls."]
+        ], 2, 2)
       ]);
-
-      const book2 = buildMiniPdf([
-        makeCoverStream("Notebook No. 02", ["Field Notes", "on Digital", "Typography"], "Sample Preview · Built-in PDF", () => {
-          let g = "0.9 w ";
-          for (let r = 18; r <= 78; r += 15) {
-            const d = r * 0.55;
-            g += `${198 - r} 245 m ${198 - d} ${245 + d} ${198 + d} ${245 + d} ${198 + r} 245 c S `;
-            g += `${198 - r} 245 m ${198 - d} ${245 - d} ${198 + d} ${245 - d} ${198 + r} 245 c S `;
-          }
-          return g;
-        }),
-        makePageStream("Field Notes on Digital Typography", "1. Measure & Margins", [
-          ["The eye tracks effortlessly across fifty-five to seventy", "characters per line. Generous outer margins cushion", "long paragraphs and invite steady reading rhythm on", "phones, tablets, and desktop Carrd layouts alike."],
-          ["On a Kindle display, chrome recedes until only a thin", "hairline rule and a discreet percentage mark remain."]
-        ], 2, 3),
-        makePageStream("Field Notes on Digital Typography", "2. Waveform Refresh", [
-          ["Real e-ink microcapsules briefly flash to clear residual", "ghosting from previous pages. Use Flash in the reader", "menu to set refresh clearing to every page, every sixth", "page, or completely off. The manual icon forces a clear."]
-        ], 3, 3)
-      ]);
-
-      const book3 = buildMiniPdf([
-        makeCoverStream("Pocket Essay No. 03", ["Small Web", "Shelves &", "Zine Rooms"], "Sample Preview · Built-in PDF", () => {
-          return "1 w 90 190 70 110 re S 176 210 70 90 re S 262 170 50 130 re S 60 170 m 336 170 l S ";
-        }),
-        makePageStream("Small Web Shelves & Zine Rooms", "Curating With GitHub", [
-          ["A static folder of PDFs needs no heavy database or", "monthly subscription. Drop booklets, zines, essays, or", "catalogs into one GitHub folder and every new file", "appears on the shelf automatically."],
-          ["You can also drop multiple URLs into CONFIG.books", "if you prefer a hand-ordered gallery with custom titles."]
-        ], 2, 3),
-        makePageStream("Small Web Shelves & Zine Rooms", "Embedding on Carrd", [
-          ["Host index.html via GitHub Pages and drop a single", "iframe inside a Carrd Embed element pointing directly", "to your published page. Every PDF added to your", "configured repository folder appears automatically."]
-        ], 3, 3)
-      ]);
-
-      return [
-        { id: "demo-quiet-ink", title: "The Quiet Architecture of Ink", data: book1, size: book1.byteLength },
-        { id: "demo-typography", title: "Field Notes on Digital Typography", data: book2, size: book2.byteLength },
-        { id: "demo-small-web", title: "Small Web Shelves & Zine Rooms", data: book3, size: book3.byteLength }
-      ];
+      return [{ id: "demo-quiet-ink", title: "The Quiet Architecture of Ink", data: book1, size: book1.byteLength }];
     }
 
     /* =====================================================================
-       GITHUB REPOSITORY LOADER & SHELF RENDERING
+       SHELF 1: GITHUB PDF REPOSITORY LOADER
        ===================================================================== */
     async function fetchGitHubBooks(cfg) {
       const cleanPath = (cfg.path || "").replace(/^\/+|\/+$/g, "");
@@ -1317,7 +1364,6 @@
         .map(item => ({
           id: `${cfg.owner}/${cfg.repo}/${item.path}`,
           title: formatTitleFromFilename(item.name),
-          // raw.githubusercontent.com sets Access-Control-Allow-Origin: * for PDF.js
           url: item.download_url,
           size: item.size || 0
         }));
@@ -1345,7 +1391,7 @@
           state.sourceLabel = "Configured PDF list";
         } else {
           state.books = createDemoBooks();
-          state.sourceLabel = "Built-in sample PDFs (set CONFIG.github in index.html to connect your repo)";
+          state.sourceLabel = "Built-in sample PDFs";
         }
       } catch (err) {
         state.books = [];
@@ -1425,15 +1471,116 @@
         cards.push({ book, frame, ph, badge, mLeft });
       }
 
-      // Sequentially render crisp Page 1 covers to keep mobile memory low
       const runId = ++state.thumbRunId;
       renderShelfThumbnails(cards, runId);
+    }
+
+    /* =====================================================================
+       SHELF 2: PODCAST LINKS (FROM podcasts.txt VIA /api/podcasts)
+       Clicking any cover opens its RSS website link in a new browser tab.
+       ===================================================================== */
+    async function loadPodcasts(forceRefresh = false) {
+      el.podCount.textContent = "Loading…";
+      el.podGrid.innerHTML = "";
+
+      try {
+        const res = await fetch(`${CONFIG.podcastsApiUrl}${forceRefresh ? "?refresh=1" : ""}`, {
+          headers: { Accept: "application/json" }
+        });
+        if (res.status === 401) {
+          location.href = "/auth/login";
+          return;
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+        const data = await res.json();
+        const shows = Array.isArray(data.podcasts) ? data.podcasts : [];
+        el.podCount.textContent = shows.length
+          ? `${shows.length} ${shows.length === 1 ? "show" : "shows"}`
+          : "";
+
+        if (!shows.length) {
+          const note = document.createElement("div");
+          note.className = "shelf-note";
+          note.textContent = data.missing
+            ? "Add podcasts.txt to your postfun/library repo (one URL per line) to show podcasts here."
+            : "Add podcast URLs to podcasts.txt (one per line) and tap ↻ to refresh.";
+          el.podGrid.appendChild(note);
+          return;
+        }
+
+        for (const show of shows) {
+          const href = safeExternalUrl(show.link || show.sourceUrl);
+          if (!href) continue;
+
+          const card = document.createElement("a");
+          card.className = "book-card";
+          card.href = href;
+          card.target = "_blank";
+          card.rel = "noopener noreferrer";
+          card.setAttribute("aria-label", `${show.title || href} (opens in new tab)`);
+
+          const frame = document.createElement("div");
+          frame.className = "cover-frame pod-frame";
+
+          const fallback = document.createElement("span");
+          fallback.className = "pod-fallback";
+          fallback.textContent = show.title || "PODCAST";
+
+          const coverUrl = safeExternalUrl(show.cover);
+          if (coverUrl) {
+            const img = document.createElement("img");
+            img.src = coverUrl;
+            img.alt = show.title ? `${show.title} cover art` : "Podcast cover art";
+            img.loading = "lazy";
+            img.referrerPolicy = "no-referrer";
+            img.addEventListener("error", () => {
+              img.remove();
+              frame.insertBefore(fallback, badge);
+            });
+            frame.appendChild(img);
+          } else {
+            frame.appendChild(fallback);
+          }
+
+          const badge = document.createElement("span");
+          badge.className = "cover-badge";
+          badge.textContent = show.error ? "ERR" : "↗";
+          frame.appendChild(badge);
+
+          const info = document.createElement("div");
+          info.className = "book-info";
+          const t = document.createElement("span");
+          t.className = "book-title";
+          t.textContent = show.title || href;
+
+          const meta = document.createElement("div");
+          meta.className = "book-meta";
+          let host = "";
+          try { host = new URL(href).hostname.replace(/^www\./, ""); } catch {}
+          const mLeft = document.createElement("span");
+          mLeft.textContent = show.author || host;
+          const mRight = document.createElement("span");
+          mRight.textContent = "RSS";
+          meta.append(mLeft, mRight);
+
+          info.append(t, meta);
+          card.append(frame, info);
+          el.podGrid.appendChild(card);
+        }
+      } catch {
+        el.podCount.textContent = "";
+        const note = document.createElement("div");
+        note.className = "shelf-note";
+        note.textContent = "Podcasts could not be loaded. Make sure worker.js and podcasts.txt are deployed.";
+        el.podGrid.appendChild(note);
+      }
     }
 
     async function loadPdfDocument(book) {
       if (!window.pdfjsLib) throw new Error("PDF.js failed to load. Check your network connection.");
       const src = book.data
-        ? { data: book.data.slice() } // slice prevents worker buffer detachment
+        ? { data: book.data.slice() }
         : { url: book.url, withCredentials: false };
       return window.pdfjsLib.getDocument({ ...src, isEvalSupported: false }).promise;
     }
@@ -1478,7 +1625,6 @@
        READER CORE: HIGH-DPI RENDERING, LRU CACHE, MODES & TRANSITIONS
        ===================================================================== */
     function getSharpDpr() {
-      // Supersample to minimum 2x for crisp 300-PPI-style vector glyphs, capped at 3x for memory safety
       return Math.min(Math.max(window.devicePixelRatio || 1, 2), 3);
     }
 
@@ -1494,7 +1640,7 @@
       }
       state.turnsSinceFlash = 0;
       el.einkFlash.classList.remove("is-flashing");
-      void el.einkFlash.offsetWidth; // force reflow to replay crisp 125ms waveform pulse
+      void el.einkFlash.offsetWidth;
       el.einkFlash.classList.add("is-flashing");
     }
 
@@ -1520,7 +1666,6 @@
       el.readerStage.classList.toggle("is-scroll", state.mode === "scroll");
       el.pageDeck.classList.toggle("hidden", state.mode === "scroll");
       el.scrollStack.classList.toggle("hidden", state.mode !== "scroll");
-      /* Disable overlay while zoomed so mouse wheel, scrollbars & panning reach #page-deck */
       el.tapZones.classList.toggle("is-disabled", state.mode === "scroll" || state.zoom > 1.01);
       el.pageDeck.classList.toggle("is-zoomed", state.zoom > 1.01);
     }
@@ -1540,7 +1685,7 @@
     }
 
     async function openBook(book) {
-      state.thumbRunId++; // pause shelf cover rendering so reader gets full bandwidth
+      state.thumbRunId++;
       state.currentBook = book;
       state.hudVisible = true;
       state.zoom = state.zoom || savedPrefs.zoom || 1;
@@ -1590,12 +1735,9 @@
       clearPageCache();
       el.readerView.classList.add("hidden");
       el.shelfView.classList.remove("hidden");
-      renderShelf(); // update progress bars cleanly
+      renderShelf();
     }
 
-    /**
-     * Calculates optimal CSS & backing-store dimensions for crisp vector rendering.
-     */
     async function computePageViewport(page, mode) {
       const base = page.getViewport({ scale: 1 });
       const stageW = Math.max(220, el.readerStage.clientWidth - (mode === "scroll" ? 28 : 12));
@@ -1611,7 +1753,6 @@
 
       const cssScale = fitScale * state.zoom;
       const dpr = getSharpDpr();
-      // Guard mobile canvas backing memory (<= ~12 MP)
       const rawPixels = base.width * cssScale * dpr * base.height * cssScale * dpr;
       const safeDpr = rawPixels > 12_000_000 ? dpr * Math.sqrt(12_000_000 / rawPixels) : dpr;
 
@@ -1641,7 +1782,6 @@
 
       const entry = { canvas: c, cssW, cssH, key };
       state.pageCache.set(key, entry);
-      // Bounded LRU cache (keep 5 pages max)
       if (state.pageCache.size > 5) {
         const oldestKey = state.pageCache.keys().next().value;
         state.pageCache.delete(oldestKey);
@@ -1681,9 +1821,6 @@
       }, 60);
     }
 
-    /**
-     * Turns to target page using either instant e-ink refresh or animated sheet slide/fold.
-     */
     async function goToPage(target, useAnim = true) {
       if (!state.pdfDoc || state.isAnimating) return;
       const clamped = Math.max(1, Math.min(state.numPages, target));
@@ -1758,7 +1895,6 @@
       el.scrollStack.innerHTML = "";
       if (!state.pdfDoc) return;
 
-      // Measure page 1 aspect ratio for crisp placeholder boxes (zero layout shift)
       const p1 = await state.pdfDoc.getPage(1);
       const vp1 = await computePageViewport(p1, "scroll");
 
@@ -1776,7 +1912,6 @@
         el.scrollStack.appendChild(wrap);
       }
 
-      // Lazy render nearby pages & discard far-away canvas bitmaps to conserve RAM
       state.scrollObserver = new IntersectionObserver(entries => {
         entries.forEach(entry => {
           const wrap = entry.target;
@@ -1792,7 +1927,6 @@
         });
       }, { root: el.readerStage, rootMargin: "500px 0px" });
 
-      // Track current visible page for footer indicator & saved reading position
       state.scrollTrackObserver = new IntersectionObserver(entries => {
         let best = null;
         for (const entry of entries) {
@@ -1884,12 +2018,16 @@
     }
 
     /* =====================================================================
-       EVENT LISTENERS: SHELF, READER TAPS, SWIPES, SCRUBBER, KEYBOARD
+       EVENT LISTENERS: SHELVES, TAPS, DRAG-PAN, PINCH-ZOOM, KEYBOARD
        ===================================================================== */
     function bindEvents() {
       // Shelf controls
       el.btnShelfTheme.addEventListener("click", toggleTheme);
-      document.getElementById("btn-shelf-refresh").addEventListener("click", loadShelf);
+      document.getElementById("btn-shelf-refresh").addEventListener("click", () => {
+        loadShelf();
+        loadPodcasts(true);
+      });
+      document.getElementById("btn-pod-refresh").addEventListener("click", () => loadPodcasts(true));
       document.getElementById("btn-notice-close").addEventListener("click", hideNotice);
 
       // Reader HUD controls
@@ -2058,19 +2196,18 @@
         updateControlUI();
       });
 
-      // Prevent iOS Safari from stealing two-finger pinch to zoom the whole browser chrome
+      // Prevent iOS Safari from stealing two-finger pinch to zoom the outer viewport
       const preventSafariGesture = (e) => {
         if (!el.readerView.classList.contains("hidden")) e.preventDefault();
       };
       el.readerStage.addEventListener("gesturestart", preventSafariGesture, { passive: false });
       el.readerStage.addEventListener("gesturechange", preventSafariGesture, { passive: false });
 
-      // Mobile touch gestures: 2-finger pinch-to-zoom (all modes) + 1-finger page swipe (unzoomed)
+      // Mobile touch gestures: 2-finger pinch-to-zoom (all modes) + 1-finger swipe (unzoomed)
       let touchStartX = 0, touchStartY = 0, touchActive = false;
       el.readerStage.addEventListener("touchstart", (e) => {
         if (!state.pdfDoc || state.isAnimating) return;
 
-        // Start 2-finger pinch-to-zoom
         if (e.touches.length === 2 && !pinch.isCommitting) {
           touchActive = false;
           const dist = touchDist(e.touches[0], e.touches[1]);
@@ -2099,7 +2236,6 @@
           pinch.target = target;
           pinch.container = container;
 
-          // Record exact page anchor for scroll mode so mixed-size PDFs stay pinned
           if (isScroll && document.elementsFromPoint) {
             const wrap = document.elementsFromPoint(mid.x, mid.y)
               .find((n) => n.classList && n.classList.contains("scroll-page-wrap"));
@@ -2116,11 +2252,7 @@
           return;
         }
 
-        // Track 1-finger horizontal swipe only when fit-to-screen in Tap/Turn mode
-        if (state.mode === "scroll" || state.zoom > 1.05 || e.touches.length !== 1 || pinch.active) {
-          touchActive = false;
-          return;
-        }
+        if (state.mode === "scroll" || state.zoom > 1.05 || e.touches.length !== 1) return;
         touchStartX = e.touches[0].clientX;
         touchStartY = e.touches[0].clientY;
         touchActive = true;
@@ -2131,104 +2263,84 @@
         e.preventDefault();
         const dist = touchDist(e.touches[0], e.touches[1]);
         const mid = touchMid(e.touches[0], e.touches[1]);
-        const nextZoom = Math.max(0.75, Math.min(4, pinch.startZoom * (dist / pinch.startDist)));
-        const visualScale = nextZoom / pinch.startZoom;
-        const dx = mid.x - pinch.startClientX;
-        const dy = mid.y - pinch.startClientY;
-
-        pinch.currentZoom = nextZoom;
+        const rawZoom = pinch.startZoom * (dist / Math.max(10, pinch.startDist));
+        pinch.currentZoom = Math.max(0.75, Math.min(4, rawZoom));
+        const scale = pinch.currentZoom / pinch.startZoom;
+        const tx = mid.x - pinch.startClientX;
+        const ty = mid.y - pinch.startClientY;
         pinch.lastClientX = mid.x;
         pinch.lastClientY = mid.y;
-        pinch.target.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${visualScale})`;
+        pinch.target.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${scale})`;
       }, { passive: false });
 
-      const finishPinch = async () => {
-        pinch.active = false;
-        pinch.cooldownUntil = Date.now() + 260;
-
-        let finalZoom = Math.round(pinch.currentZoom * 100) / 100;
-        if (finalZoom >= 0.94 && finalZoom <= 1.06) finalZoom = 1;
-
-        // If zoom barely changed, restore styles without re-rendering
-        if (Math.abs(finalZoom - pinch.startZoom) < 0.02) {
-          clearPinchStyles();
-          return;
-        }
-
-        const isScroll = state.mode === "scroll";
-        const cRect = pinch.container.getBoundingClientRect();
-        const vpX = pinch.lastClientX - cRect.left;
-        const vpY = pinch.lastClientY - cRect.top;
-        const anchor = {
-          relX: pinch.relX,
-          relY: pinch.relY,
-          pageNum: pinch.pageNum,
-          pageRelY: pinch.pageRelY,
-          vpX,
-          vpY
-        };
-
-        pinch.isCommitting = true;
-        state.zoom = finalZoom;
-        savePrefs();
-
-        try {
-          if (isScroll) {
-            clearPageCache();
-            updateControlUI();
-            await setupScrollMode(false);
-            clearPinchStyles();
-            if (anchor.pageNum) {
-              const w = el.scrollStack.querySelector(`[data-page="${anchor.pageNum}"]`);
-              if (w) el.readerStage.scrollTop = Math.max(0, w.offsetTop + anchor.pageRelY * w.offsetHeight - anchor.vpY);
-            } else {
-              el.readerStage.scrollTop = Math.max(0, anchor.relY * el.scrollStack.scrollHeight - anchor.vpY);
-            }
-            el.readerStage.scrollLeft = Math.max(0, anchor.relX * el.scrollStack.scrollWidth - anchor.vpX);
-          } else {
-            // Render sharp supersampled canvas first so there is zero flash when clearing transform
-            const entry = await renderPageToOffscreen(state.pageNum);
-            clearPinchStyles();
-            updateControlUI();
-            paintToCanvas(el.pageCanvas, entry);
-            if (finalZoom > 1.01) {
-              const targetLeft = el.sheetSlot.offsetLeft + anchor.relX * el.sheetSlot.offsetWidth - anchor.vpX;
-              const targetTop = el.sheetSlot.offsetTop + anchor.relY * el.sheetSlot.offsetHeight - anchor.vpY;
-              el.pageDeck.scrollLeft = Math.max(0, targetLeft);
-              el.pageDeck.scrollTop = Math.max(0, targetTop);
-            } else {
-              el.pageDeck.scrollLeft = 0;
-              el.pageDeck.scrollTop = 0;
-            }
-            prefetchNeighbors(state.pageNum);
-          }
-        } catch {
-          clearPinchStyles();
-          updateControlUI();
-        } finally {
-          pinch.isCommitting = false;
-        }
-      };
-
-      el.readerStage.addEventListener("touchend", (e) => {
+      const finishTouch = async (e, cancelled = false) => {
         if (pinch.active) {
-          if (e.touches.length < 2) finishPinch();
+          if (e.touches.length >= 2) return;
+          const isScroll = state.mode === "scroll";
+          const container = pinch.container;
+          const target = pinch.target;
+          const midX = pinch.lastClientX;
+          const midY = pinch.lastClientY;
+          const relX = pinch.relX;
+          const relY = pinch.relY;
+          const anchorPage = pinch.pageNum;
+          const anchorPageRelY = pinch.pageRelY;
+          const prevZoom = pinch.startZoom;
+          let nextZoom = Math.max(0.75, Math.min(4, Math.round(pinch.currentZoom * 100) / 100));
+          if (Math.abs(nextZoom - 1) < 0.06) nextZoom = 1;
+
+          pinch.active = false;
+          pinch.isCommitting = true;
+          pinch.cooldownUntil = Date.now() + 260;
+          clearPinchStyles();
+
+          try {
+            if (!cancelled && nextZoom !== prevZoom) {
+              state.zoom = nextZoom;
+              savePrefs();
+              updateControlUI();
+              await rerenderCurrentView();
+
+              if (container && target) {
+                if (isScroll) {
+                  if (anchorPage) {
+                    const wrap = el.scrollStack.querySelector(`[data-page="${anchorPage}"]`);
+                    if (wrap) {
+                      const wRect = wrap.getBoundingClientRect();
+                      container.scrollTop += (wRect.top + anchorPageRelY * wRect.height) - midY;
+                    }
+                  }
+                  const tRect = target.getBoundingClientRect();
+                  container.scrollLeft += (tRect.left + relX * tRect.width) - midX;
+                } else if (nextZoom > 1.01) {
+                  const tRect = target.getBoundingClientRect();
+                  container.scrollLeft += (tRect.left + relX * tRect.width) - midX;
+                  container.scrollTop += (tRect.top + relY * tRect.height) - midY;
+                } else {
+                  container.scrollTop = 0;
+                  container.scrollLeft = 0;
+                }
+              }
+            }
+          } finally {
+            pinch.isCommitting = false;
+          }
           return;
         }
-        if (!touchActive || state.mode === "scroll" || Date.now() < pinch.cooldownUntil) return;
+
+        if (!touchActive) return;
         touchActive = false;
+        if (cancelled || state.mode === "scroll" || state.zoom > 1.05 || !e.changedTouches.length) return;
         const dx = e.changedTouches[0].clientX - touchStartX;
         const dy = e.changedTouches[0].clientY - touchStartY;
         if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.4) {
           if (dx < 0) goToPage(state.pageNum + 1);
           else goToPage(state.pageNum - 1);
         }
-      }, { passive: true });
+      };
 
-      el.readerStage.addEventListener("touchcancel", () => {
-        touchActive = false;
-        if (pinch.active) finishPinch();
-      }, { passive: true });
+      el.readerStage.addEventListener("touchend", (e) => finishTouch(e, false), { passive: true });
+      el.readerStage.addEventListener("touchcancel", (e) => finishTouch(e, true), { passive: true });
 
       // Footer page-jump inline input (no prompt/alert dialogs)
       el.btnPageLabel.addEventListener("click", () => {
@@ -2305,6 +2417,7 @@
       applyTheme();
       bindEvents();
       loadShelf();
+      loadPodcasts(false);
     });
   </script>
 </body>

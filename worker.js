@@ -13,6 +13,9 @@
      - PATREON_MIN_CENTS     (minimum monthly cents, e.g. 500 for $5)
      - ADMIN_PATREON_IDS     (comma-separated Patreon user IDs, e.g. yours)
      - PATREON_URL           (link for "Join on Patreon" button)
+
+   Optional podcast list file:
+     - podcasts.txt          (one RSS, Apple Podcasts, Spotify, or site URL per line)
    ===================================================================== */
 
 const SESSION_COOKIE = "patreon_session";
@@ -22,16 +25,11 @@ const SESSION_TTL_SEC = 60 * 60 * 24 * 7; // 7 days
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-/**
- * Main Cloudflare Worker entry point.
- * Runs before static assets because run_worker_first is true in wrangler.jsonc.
- */
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    // 1. Clear auth cookies on logout
     if (path === "/auth/logout") {
       const headers = new Headers({ Location: "/" });
       headers.append("Set-Cookie", expireCookie(SESSION_COOKIE));
@@ -39,7 +37,6 @@ export default {
       return new Response(null, { status: 302, headers });
     }
 
-    // 2. Verify required environment variables before running auth flows
     const required = [
       "PATREON_CLIENT_ID",
       "PATREON_CLIENT_SECRET",
@@ -58,7 +55,6 @@ export default {
       );
     }
 
-    // 3. OAuth routes
     if (path === "/auth/login") {
       return handleLogin(url, env);
     }
@@ -67,7 +63,6 @@ export default {
       return handleCallback(request, url, env);
     }
 
-    // 4. Verify session cookie before serving any static library files
     const cookies = parseCookies(request.headers.get("Cookie") || "");
     const session = await verifySession(cookies[SESSION_COOKIE], env.SESSION_SECRET);
     if (session) {
@@ -81,10 +76,12 @@ export default {
           500
         );
       }
+      if (path === "/api/podcasts") {
+        return handlePodcastsApi(url, env);
+      }
       return env.ASSETS.fetch(request);
     }
 
-    // 5. Return JSON 401 for non-HTML background requests (API/fetch calls)
     const accept = request.headers.get("Accept") || "";
     if (accept && !accept.includes("text/html") && !accept.includes("*/*")) {
       return new Response(JSON.stringify({ error: "Authentication required" }), {
@@ -93,7 +90,6 @@ export default {
       });
     }
 
-    // 6. Show e-ink Patreon login screen
     const patreonUrl = safeHttpUrl(env.PATREON_URL);
     return htmlResponse(
       renderPage({
@@ -123,7 +119,6 @@ function handleLogin(url, env) {
   authUrl.searchParams.set("scope", "identity identity.memberships");
   authUrl.searchParams.set("state", state);
 
-  // Encode spaces as %20 for strictest compatibility with Patreon
   const location = authUrl.toString().replace(/\+/g, "%20");
   const headers = new Headers({ Location: location });
   headers.append(
@@ -165,12 +160,10 @@ async function handleCallback(request, url, env) {
   const cookies = parseCookies(request.headers.get("Cookie") || "");
   const savedState = cookies[STATE_COOKIE] || "";
 
-  // Constant-time CSRF state check
   if (!code || !state || !savedState || !timingSafeEqual(state, savedState)) {
     return fail("SESSION EXPIRED", "Your login request expired or could not be verified. Please try again.", 400);
   }
 
-  // Exchange authorization code for Patreon access token
   let tokenData;
   try {
     const tokenRes = await fetch("https://www.patreon.com/api/oauth2/token", {
@@ -204,7 +197,6 @@ async function handleCallback(request, url, env) {
     return fail("AUTH ERROR", "Patreon did not return an access token. Please try again.", 502);
   }
 
-  // Fetch user identity and memberships for this campaign
   const tierIds = parseCsvSet(env.PATREON_TIER_ID);
   const includes =
     tierIds.size > 0
@@ -237,7 +229,6 @@ async function handleCallback(request, url, env) {
   const adminIds = parseCsvSet(env.ADMIN_PATREON_IDS);
   let allowed = Boolean(userId && adminIds.has(userId));
 
-  // Allow any campaign member (free or paid) unless tier or minimum pledge rules are set
   if (!allowed) {
     const campaignId = String(env.PATREON_CAMPAIGN_ID).trim();
     const included = Array.isArray(identity?.included) ? identity.included : [];
@@ -253,7 +244,6 @@ async function handleCallback(request, url, env) {
       const requiresPaid = tierIds.size > 0 || minCents > 0;
 
       if (!requiresPaid) {
-        // Free members have patron_status: null; paid members have "active_patron"
         allowed = true;
       } else if (member.attributes?.patron_status === "active_patron") {
         allowed = true;
@@ -281,7 +271,6 @@ async function handleCallback(request, url, env) {
     );
   }
 
-  // Issue signed HttpOnly session cookie (7 days)
   const payload = { uid: userId, exp: Date.now() + SESSION_TTL_SEC * 1000 };
   const token = await signSession(payload, env.SESSION_SECRET);
 
@@ -292,6 +281,456 @@ async function handleCallback(request, url, env) {
     `${SESSION_COOKIE}=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${SESSION_TTL_SEC}`
   );
   return new Response(null, { status: 302, headers });
+}
+
+/* ---------------------------------------------------------------------
+   LIGHTWEIGHT PODCAST SHELF ENDPOINT (/api/podcasts)
+   Reads podcasts.txt and returns only cover art, title, author & website link.
+   --------------------------------------------------------------------- */
+const MAX_PODCASTS = 30;
+const PODCAST_CACHE_TTL_SEC = 1800; // 30 minutes
+
+async function handlePodcastsApi(url, env) {
+  const forceRefresh = url.searchParams.get("refresh") === "1";
+
+  let rawList = "";
+  try {
+    const listRes = await env.ASSETS.fetch(new Request(new URL("/podcasts.txt", url.origin).toString()));
+    if (listRes.status === 404) {
+      return jsonResponse(JSON.stringify({ podcasts: [], missing: true }), 200);
+    }
+    if (!listRes.ok) {
+      return jsonResponse(JSON.stringify({ error: `Could not read podcasts.txt (${listRes.status})` }), 502);
+    }
+    rawList = await listRes.text();
+  } catch {
+    return jsonResponse(JSON.stringify({ error: "Could not read podcasts.txt" }), 502);
+  }
+
+  const seen = new Set();
+  const urls = [];
+  for (const line of rawList.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) continue;
+    const safe = isSafePublicUrl(trimmed);
+    if (safe && !seen.has(safe)) {
+      seen.add(safe);
+      urls.push(safe);
+      if (urls.length >= MAX_PODCASTS) break;
+    }
+  }
+
+  if (!urls.length) {
+    return jsonResponse(JSON.stringify({ podcasts: [], missing: false }), 200);
+  }
+
+  const listHash = fnv1aHex(urls.join("\n"));
+  const cacheKey = new Request(`${url.origin}/__internal/podcasts-shelf/${listHash}`, { method: "GET" });
+  let cache = null;
+  try { cache = caches.default; } catch {}
+
+  if (cache && !forceRefresh) {
+    try {
+      const cached = await cache.match(cacheKey);
+      if (cached) return jsonResponse(await cached.text(), 200);
+    } catch {}
+  }
+
+  const results = await Promise.allSettled(urls.map((u) => fetchPodcastCard(u)));
+  const podcasts = results.map((res, idx) => {
+    if (res.status === "fulfilled") return res.value;
+    const fallbackUrl = urls[idx];
+    let host = fallbackUrl;
+    try { host = new URL(fallbackUrl).hostname.replace(/^www\./, ""); } catch {}
+    return {
+      sourceUrl: fallbackUrl,
+      title: host,
+      author: "",
+      cover: "",
+      link: fallbackUrl,
+      error: res.reason?.message || "Could not load",
+    };
+  });
+
+  const body = JSON.stringify({ podcasts, missing: false });
+
+  if (cache && podcasts.some((p) => !p.error)) {
+    try {
+      await cache.put(
+        cacheKey,
+        new Response(body, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": `public, max-age=${PODCAST_CACHE_TTL_SEC}`,
+          },
+        })
+      );
+    } catch {}
+  }
+
+  return jsonResponse(body, 200);
+}
+
+async function fetchPodcastCard(rawUrl) {
+  // 1. Apple Podcasts URL -> iTunes lookup (+ RSS header to grab official website <link>)
+  const appleMatch = rawUrl.match(/^https?:\/\/(?:podcasts|itunes)\.apple\.com\/[^?#]*\/id(\d+)/i);
+  if (appleMatch) {
+    const lookup = await fetchJson(`https://itunes.apple.com/lookup?id=${appleMatch[1]}&entity=podcast`);
+    const info = Array.isArray(lookup?.results) ? lookup.results[0] : null;
+    if (!info) throw new Error("Apple Podcasts show not found");
+
+    const base = {
+      sourceUrl: rawUrl,
+      title: cleanText(info.collectionName || info.trackName, 140) || "Untitled Podcast",
+      author: cleanText(info.artistName, 100),
+      cover: safeHttpUrl(info.artworkUrl600 || info.artworkUrl100),
+      link: safeHttpUrl(info.collectionViewUrl) || rawUrl,
+    };
+
+    const feedUrl = safeHttpUrl(info.feedUrl);
+    if (feedUrl) {
+      try {
+        const rss = await fetchHeaderText(feedUrl);
+        const parsed = parseFeedHeader(rss.text, rss.finalUrl);
+        return {
+          sourceUrl: rawUrl,
+          title: parsed.title || base.title,
+          author: parsed.author || base.author,
+          cover: parsed.cover || base.cover,
+          link: parsed.link || base.link,
+        };
+      } catch {
+        return base;
+      }
+    }
+    return base;
+  }
+
+  // 2. Spotify show URL -> oEmbed cover + title
+  if (/^https?:\/\/open\.spotify\.com\/show\//i.test(rawUrl)) {
+    const oembed = await fetchJson(`https://open.spotify.com/oembed?url=${encodeURIComponent(rawUrl)}`);
+    return {
+      sourceUrl: rawUrl,
+      title: cleanText(oembed?.title, 140) || "Spotify Podcast",
+      author: "Spotify",
+      cover: safeHttpUrl(oembed?.thumbnail_url),
+      link: rawUrl,
+    };
+  }
+
+  // 3. RSS/Atom feed OR regular website (reads header only)
+  const fetched = await fetchHeaderText(rawUrl);
+  const head = fetched.text.trimStart().slice(0, 600);
+  const looksXml =
+    fetched.contentType.includes("xml") ||
+    fetched.contentType.includes("rss") ||
+    fetched.contentType.includes("atom") ||
+    /^<\?xml|^<rss\b|^<feed\b/i.test(head);
+
+  if (looksXml) {
+    const parsed = parseFeedHeader(fetched.text, fetched.finalUrl);
+    return {
+      sourceUrl: rawUrl,
+      title: parsed.title || new URL(fetched.finalUrl).hostname.replace(/^www\./, ""),
+      author: parsed.author,
+      cover: parsed.cover,
+      link: parsed.link || fetched.finalUrl,
+    };
+  }
+
+  const meta = parseHtmlMeta(fetched.text, fetched.finalUrl);
+  if (meta.rssUrl) {
+    try {
+      const rss = await fetchHeaderText(meta.rssUrl);
+      const parsed = parseFeedHeader(rss.text, rss.finalUrl);
+      return {
+        sourceUrl: rawUrl,
+        title: parsed.title || meta.title,
+        author: parsed.author,
+        cover: parsed.cover || meta.cover,
+        link: parsed.link || fetched.finalUrl,
+      };
+    } catch {}
+  }
+
+  return {
+    sourceUrl: rawUrl,
+    title: meta.title || new URL(fetched.finalUrl).hostname.replace(/^www\./, ""),
+    author: "",
+    cover: meta.cover,
+    link: fetched.finalUrl,
+  };
+}
+
+async function fetchJson(targetUrl, timeoutMs = 5500) {
+  const safe = isSafePublicUrl(targetUrl);
+  if (!safe) throw new Error("Blocked URL");
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(safe, {
+      redirect: "follow",
+      signal: ctrl.signal,
+      headers: {
+        "User-Agent": "BaroneZoneLibrary/1.0 (+https://library.baronly.fans)",
+        Accept: "application/json",
+      },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchHeaderText(targetUrl, maxBytes = 64000, timeoutMs = 5500) {
+  const safe = isSafePublicUrl(targetUrl);
+  if (!safe) throw new Error("Blocked URL");
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(safe, {
+      redirect: "follow",
+      signal: ctrl.signal,
+      headers: {
+        "User-Agent": "BaroneZoneLibrary/1.0 (+https://library.baronly.fans)",
+        Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml, text/html;q=0.8, */*;q=0.5",
+      },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const finalUrl = res.url || safe;
+    if (!isSafePublicUrl(finalUrl)) throw new Error("Blocked redirect");
+    const contentType = (res.headers.get("content-type") || "").toLowerCase();
+
+    if (!res.body || typeof res.body.getReader !== "function") {
+      return { text: (await res.text()).slice(0, maxBytes), contentType, finalUrl };
+    }
+
+    const reader = res.body.getReader();
+    const td = new TextDecoder("utf-8", { fatal: false });
+    let text = "";
+    let bytes = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      text += td.decode(value, { stream: true });
+      // Stop right at the first episode entry or </head> to keep fetches tiny & fast
+      if (/<(?:item|entry)\b/i.test(text) || /<\/head\s*>/i.test(text) || bytes >= maxBytes) {
+        try { await reader.cancel(); } catch {}
+        break;
+      }
+    }
+    text += td.decode();
+    return { text, contentType, finalUrl };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseFeedHeader(xml, feedUrl) {
+  const isAtom = /<feed[\s>]/i.test(xml) && !/<rss[\s>]/i.test(xml);
+  const header = xml.split(isAtom ? /<entry\b[^>]*>/i : /<item\b[^>]*>/i)[0] || "";
+
+  let authorRaw = getTagText(header, "itunes:author") || getTagText(header, "author") || getTagText(header, "managingEditor");
+  const atomName = getTagText(authorRaw, "name");
+  if (atomName) authorRaw = atomName;
+
+  const imageBlock = getTagText(header, "image");
+  const rawCover =
+    getAttrValue(header, "itunes:image", "href") ||
+    getTagText(imageBlock, "url") ||
+    getTagText(header, "logo") ||
+    getTagText(header, "icon") ||
+    getAttrValue(header, "media:thumbnail", "url");
+
+  const rawLink = isAtom
+    ? (getAtomLink(header) || getTagText(header, "link"))
+    : (getTagText(header, "link") || getAtomLink(header));
+
+  return {
+    title: cleanText(getTagText(header, "title"), 140),
+    author: cleanText(authorRaw, 100),
+    cover: resolveHttpUrl(rawCover, feedUrl),
+    link: resolveHttpUrl(cleanText(rawLink, 500), feedUrl),
+  };
+}
+
+function parseHtmlMeta(html, pageUrl) {
+  let rssUrl = "";
+  const linkRe = /<link\b([^>]*)>/ig;
+  let m;
+  while ((m = linkRe.exec(html)) !== null) {
+    const attrs = m[1] || "";
+    const rel = readAttr(attrs, "rel").toLowerCase();
+    const type = readAttr(attrs, "type").toLowerCase();
+    if (rel.includes("alternate") && (type.includes("rss") || type.includes("atom"))) {
+      const href = readAttr(attrs, "href");
+      if (href) {
+        rssUrl = resolveHttpUrl(href, pageUrl);
+        break;
+      }
+    }
+  }
+  const title = cleanText(getMetaContent(html, "og:title") || getTagText(html, "title"), 140);
+  const cover = resolveHttpUrl(getMetaContent(html, "og:image") || getMetaContent(html, "twitter:image"), pageUrl);
+  return { rssUrl, title, cover };
+}
+
+function getTagText(src, tag) {
+  if (!src) return "";
+  const openRe = new RegExp(`<${tag}(?:\\s([^>]*))?>`, "ig");
+  const closeRe = new RegExp(`<\\/${tag}\\s*>`, "ig");
+  let om;
+  while ((om = openRe.exec(src)) !== null) {
+    if ((om[1] || "").trim().endsWith("/")) continue;
+    const start = openRe.lastIndex;
+    closeRe.lastIndex = start;
+    const cm = closeRe.exec(src);
+    if (cm) return src.slice(start, cm.index);
+    return "";
+  }
+  return "";
+}
+
+function getAtomLink(src) {
+  const re = /<link\b([^>]*)>/ig;
+  let fallback = "";
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    const attrs = m[1] || "";
+    const href = readAttr(attrs, "href");
+    if (!href) continue;
+    const rel = readAttr(attrs, "rel").toLowerCase();
+    const type = readAttr(attrs, "type").toLowerCase();
+    if (rel === "self" || type.includes("xml") || type.includes("rss") || type.includes("atom")) continue;
+    if (rel === "alternate") return href;
+    if (!rel && !fallback) fallback = href;
+  }
+  return fallback;
+}
+
+function getMetaContent(html, key) {
+  const re = /<meta\b([^>]*)>/ig;
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    const attrs = m[1] || "";
+    const prop = (readAttr(attrs, "property") || readAttr(attrs, "name")).toLowerCase();
+    if (prop === key.toLowerCase()) {
+      const content = readAttr(attrs, "content");
+      if (content) return content;
+    }
+  }
+  return "";
+}
+
+function getAttrValue(src, tag, attr) {
+  if (!src) return "";
+  const re = new RegExp(`<${tag}\\b([^>]*)>`, "ig");
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    const val = readAttr(m[1] || "", attr);
+    if (val) return val;
+  }
+  return "";
+}
+
+function readAttr(attrs, name) {
+  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>]+))`, "i");
+  const m = re.exec(attrs || "");
+  return m ? decodeEntities(stripCdata(m[1] || m[2] || m[3] || "")).trim() : "";
+}
+
+function stripCdata(s) {
+  return String(s || "").replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1");
+}
+
+function decodeEntities(s) {
+  return String(s || "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = parseInt(dec, 10);
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    });
+}
+
+function cleanText(raw, maxLen = 0) {
+  if (!raw) return "";
+  let s = decodeEntities(stripCdata(raw));
+  s = s.replace(/<[^>]*>/g, " ");
+  s = decodeEntities(s).replace(/\s+/g, " ").trim();
+  if (maxLen > 0 && s.length > maxLen) {
+    s = s.slice(0, maxLen - 1).replace(/\s+\S*$/, "").trim() + "…";
+  }
+  return s;
+}
+
+function resolveHttpUrl(raw, baseUrl) {
+  const clean = String(raw || "").trim();
+  if (!clean) return "";
+  try {
+    const u = new URL(clean, baseUrl);
+    return u.protocol === "https:" || u.protocol === "http:" ? u.toString() : "";
+  } catch {
+    return "";
+  }
+}
+
+function isSafePublicUrl(raw) {
+  const clean = safeHttpUrl(raw);
+  if (!clean) return "";
+  try {
+    const h = new URL(clean).hostname.toLowerCase();
+    if (
+      h === "localhost" ||
+      h.endsWith(".localhost") ||
+      h.endsWith(".local") ||
+      h.endsWith(".internal") ||
+      h === "0.0.0.0" ||
+      h === "[::1]" ||
+      /^127\./.test(h) ||
+      /^10\./.test(h) ||
+      /^192\.168\./.test(h) ||
+      /^169\.254\./.test(h) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(h) ||
+      /^\[?(fc|fd|fe80)/i.test(h)
+    ) {
+      return "";
+    }
+    return clean;
+  } catch {
+    return "";
+  }
+}
+
+function fnv1aHex(str) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16);
+}
+
+function jsonResponse(body, status = 200) {
+  return new Response(body, {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "private, no-store",
+    },
+  });
 }
 
 /* ---------------------------------------------------------------------
