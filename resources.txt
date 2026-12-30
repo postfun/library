@@ -1,0 +1,8 @@
+# Add one resource per line in the format: Title | https://example.com
+# Blank lines and lines starting with # are ignored.
+# Each entry appears on the Improv Resources shelf as a square Workbench card.
+#
+# Examples (remove the # to activate, or replace with your own):
+Improv Resource Center | https://wiki.improvresourcecenter.com/index.php?title=Main_Page
+Will Hines Substack | https://willhines.substack.com/
+Improv Encyclopedia | https://improvencyclopedia.org/
