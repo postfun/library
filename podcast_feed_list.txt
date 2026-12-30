@@ -7,5 +7,4 @@
 #   - Spotify show URLs        (pulls cover art, title & Spotify link)
 #
 # Examples (remove the # to activate, or delete and paste your own):
-# https://podcasts.apple.com/us/podcast/your-show/id123456789
-# https://feeds.example.com/podcast.rss
+https://rss.art19.com/improv4humans-with-matt-besser
