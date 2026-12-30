@@ -437,6 +437,32 @@
       word-break: break-word;
     }
 
+    /* Third shelf: Improv Resources (square Workbench text cards) */
+    .res-frame {
+      aspect-ratio: 1 / 1;
+      background: var(--paper);
+      padding: 12px;
+    }
+
+    .res-inner {
+      width: 100%;
+      height: 100%;
+      border: 1px solid var(--rule);
+      padding: 10px 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      font-family: var(--font-heading);
+      font-size: clamp(15px, 2.2vw, 19px);
+      font-weight: 400;
+      line-height: 1.2;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      color: var(--ink);
+      word-break: break-word;
+    }
+
     .shelf-note {
       grid-column: 1 / -1;
       border: 1px solid var(--rule);
@@ -913,6 +939,20 @@
         </div>
         <div id="pod-grid" class="pod-grid"></div>
       </section>
+
+      <!-- Shelf 3: Improv Resources (square Workbench text links from resources.txt) -->
+      <section id="resource-shelf" class="podcast-shelf" aria-label="Improv Resources">
+        <div class="section-header">
+          <div class="shelf-brand">
+            <h2 class="section-title">IMPROV RESOURCES</h2>
+            <span id="res-count" class="shelf-meta"></span>
+          </div>
+          <div class="shelf-actions">
+            <button id="btn-res-refresh" type="button" title="Refresh Resources">↻</button>
+          </div>
+        </div>
+        <div id="res-grid" class="pod-grid"></div>
+      </section>
     </main>
 
     <footer class="shelf-footer">
@@ -1020,7 +1060,8 @@
       // Optional manual list of PDFs (used instead of GitHub API if populated):
       // Example: { id: "notes", title: "Field Notes", url: "https://raw.githubusercontent.com/..." }
       books: [],
-      podcastsApiUrl: "/api/podcasts"
+      podcastsApiUrl: "/api/podcasts",
+      resourcesUrl: "/resources.txt"
     };
 
     const PDFJS_WORKER = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
@@ -1134,6 +1175,8 @@
       shelfGrid: document.getElementById("shelf-grid"),
       podCount: document.getElementById("pod-count"),
       podGrid: document.getElementById("pod-grid"),
+      resCount: document.getElementById("res-count"),
+      resGrid: document.getElementById("res-grid"),
       shelfSource: document.getElementById("shelf-source"),
       shelfNotice: document.getElementById("shelf-notice"),
       shelfNoticeText: document.getElementById("shelf-notice-text"),
@@ -1574,6 +1617,110 @@
         note.className = "shelf-note";
         note.textContent = "Podcasts could not be loaded. Make sure worker.js and podcasts.txt are deployed.";
         el.podGrid.appendChild(note);
+      }
+    }
+
+    /* =====================================================================
+       SHELF 3: IMPROV RESOURCES (FROM resources.txt)
+       Format per line: Custom Title | https://example.com
+       ===================================================================== */
+    async function loadResources() {
+      el.resCount.textContent = "Loading…";
+      el.resGrid.innerHTML = "";
+
+      try {
+        const res = await fetch(`${CONFIG.resourcesUrl}?t=${Date.now()}`, {
+          cache: "no-store",
+          headers: { Accept: "text/plain" }
+        });
+        if (res.status === 401) {
+          location.href = "/auth/login";
+          return;
+        }
+        if (res.status === 404) {
+          el.resCount.textContent = "";
+          const note = document.createElement("div");
+          note.className = "shelf-note";
+          note.textContent = "Add resources.txt to your postfun/library repo (one 'Title | URL' per line) to show resources here.";
+          el.resGrid.appendChild(note);
+          return;
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+        const raw = await res.text();
+        const items = [];
+        for (const line of raw.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) continue;
+          const pipeIdx = trimmed.indexOf("|");
+          let label = "";
+          let urlStr = "";
+          if (pipeIdx !== -1) {
+            label = trimmed.slice(0, pipeIdx).trim();
+            urlStr = trimmed.slice(pipeIdx + 1).trim();
+          } else {
+            urlStr = trimmed;
+          }
+          const href = safeExternalUrl(urlStr);
+          if (!href) continue;
+          let host = "";
+          try { host = new URL(href).hostname.replace(/^www\./, ""); } catch {}
+          items.push({ title: label || host || href, href, host });
+        }
+
+        el.resCount.textContent = items.length
+          ? `${items.length} ${items.length === 1 ? "link" : "links"}`
+          : "";
+
+        if (!items.length) {
+          const note = document.createElement("div");
+          note.className = "shelf-note";
+          note.textContent = "Add links to resources.txt (one 'Title | URL' per line) and tap ↻ to refresh.";
+          el.resGrid.appendChild(note);
+          return;
+        }
+
+        for (const item of items) {
+          const card = document.createElement("a");
+          card.className = "book-card";
+          card.href = item.href;
+          card.target = "_blank";
+          card.rel = "noopener noreferrer";
+          card.setAttribute("aria-label", `${item.title} (opens in new tab)`);
+
+          const frame = document.createElement("div");
+          frame.className = "cover-frame res-frame";
+
+          const inner = document.createElement("div");
+          inner.className = "res-inner";
+          inner.textContent = item.title;
+
+          const badge = document.createElement("span");
+          badge.className = "cover-badge";
+          badge.textContent = "↗";
+
+          frame.append(inner, badge);
+
+          const info = document.createElement("div");
+          info.className = "book-info";
+          const meta = document.createElement("div");
+          meta.className = "book-meta";
+          const mLeft = document.createElement("span");
+          mLeft.textContent = item.host;
+          const mRight = document.createElement("span");
+          mRight.textContent = "LINK";
+          meta.append(mLeft, mRight);
+          info.appendChild(meta);
+
+          card.append(frame, info);
+          el.resGrid.appendChild(card);
+        }
+      } catch {
+        el.resCount.textContent = "";
+        const note = document.createElement("div");
+        note.className = "shelf-note";
+        note.textContent = "Resources could not be loaded. Make sure resources.txt is deployed.";
+        el.resGrid.appendChild(note);
       }
     }
 
@@ -2026,8 +2173,10 @@
       document.getElementById("btn-shelf-refresh").addEventListener("click", () => {
         loadShelf();
         loadPodcasts(true);
+        loadResources();
       });
       document.getElementById("btn-pod-refresh").addEventListener("click", () => loadPodcasts(true));
+      document.getElementById("btn-res-refresh").addEventListener("click", loadResources);
       document.getElementById("btn-notice-close").addEventListener("click", hideNotice);
 
       // Reader HUD controls
@@ -2418,6 +2567,7 @@
       bindEvents();
       loadShelf();
       loadPodcasts(false);
+      loadResources();
     });
   </script>
 </body>
