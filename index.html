@@ -486,6 +486,8 @@
       height: calc(100dvh - var(--foot-h));
       background: var(--paper);
       overflow: hidden;
+      /* Disable browser whole-page pinch so JS handles crisp PDF pinch-zoom */
+      touch-action: pan-x pan-y;
     }
 
     .reader-stage.is-scroll {
@@ -503,15 +505,22 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      touch-action: pan-y pinch-zoom;
+      touch-action: pan-x pan-y;
     }
 
     .page-deck.is-zoomed {
       overflow: auto;
+      -webkit-overflow-scrolling: touch;
       align-items: flex-start;
-      justify-content: safe center;
-      padding: 8px;
-      touch-action: pan-x pan-y pinch-zoom;
+      justify-content: flex-start;
+      /* Top padding clears the floating HUD bar when scrolled to top */
+      padding: 58px 12px 24px;
+      cursor: grab;
+    }
+
+    .page-deck.is-zoomed.is-dragging {
+      cursor: grabbing;
+      user-select: none;
     }
 
     .sheet-slot {
@@ -525,6 +534,9 @@
 
     .page-deck.is-zoomed .sheet-slot {
       max-width: none;
+      flex-shrink: 0;
+      /* Centers when smaller than viewport; collapses to top-left when overflowing */
+      margin: auto;
     }
 
     .sheet-slot canvas {
@@ -571,6 +583,7 @@
       display: flex;
       z-index: 12;
       pointer-events: auto;
+      touch-action: pan-x pan-y;
     }
 
     .tap-zones.is-disabled {
@@ -778,6 +791,8 @@
     @media (max-width: 520px) {
       .hud-left { flex: 1 1 100%; }
       .seg-group button, .hud-btn-box { padding: 4px 6px; font-size: 10px; min-height: 28px; }
+      /* Extra clearance when the top HUD wraps onto two rows on small screens */
+      .page-deck.is-zoomed, .scroll-stack { padding-top: 86px; }
     }
   </style>
 </head>
@@ -1505,7 +1520,8 @@
       el.readerStage.classList.toggle("is-scroll", state.mode === "scroll");
       el.pageDeck.classList.toggle("hidden", state.mode === "scroll");
       el.scrollStack.classList.toggle("hidden", state.mode !== "scroll");
-      el.tapZones.classList.toggle("is-disabled", state.mode === "scroll");
+      /* Disable overlay while zoomed so mouse wheel, scrollbars & panning reach #page-deck */
+      el.tapZones.classList.toggle("is-disabled", state.mode === "scroll" || state.zoom > 1.01);
       el.pageDeck.classList.toggle("is-zoomed", state.zoom > 1.01);
     }
 
@@ -1527,7 +1543,9 @@
       state.thumbRunId++; // pause shelf cover rendering so reader gets full bandwidth
       state.currentBook = book;
       state.hudVisible = true;
-      state.zoom = savedPrefs.zoom || 1;
+      state.zoom = state.zoom || savedPrefs.zoom || 1;
+      el.pageDeck.scrollTop = 0;
+      el.pageDeck.scrollLeft = 0;
       clearPageCache();
 
       el.shelfView.classList.add("hidden");
@@ -1682,7 +1700,7 @@
 
       const direction = clamped > state.pageNum ? 1 : -1;
 
-      if (state.mode === "turn" && useAnim) {
+      if (state.mode === "turn" && useAnim && state.zoom <= 1.01) {
         state.isAnimating = true;
         try {
           const nextEntry = await renderPageToOffscreen(clamped);
@@ -1717,6 +1735,8 @@
         }
       } else {
         state.pageNum = clamped;
+        el.pageDeck.scrollTop = 0;
+        el.pageDeck.scrollLeft = 0;
         await renderSinglePage(clamped);
         triggerEInkFlash(false);
         prefetchNeighbors(clamped);
@@ -1880,7 +1900,7 @@
       });
 
       document.getElementById("btn-zoom-in").addEventListener("click", () => {
-        state.zoom = Math.min(2.5, Math.round((state.zoom + 0.25) * 100) / 100);
+        state.zoom = Math.min(4, Math.round((state.zoom + 0.25) * 100) / 100);
         savePrefs(); updateControlUI(); rerenderCurrentView();
       });
 
@@ -1891,6 +1911,8 @@
 
       el.btnZoomFit.addEventListener("click", () => {
         state.zoom = 1;
+        el.pageDeck.scrollTop = 0;
+        el.pageDeck.scrollLeft = 0;
         savePrefs(); updateControlUI(); rerenderCurrentView();
       });
 
@@ -1914,8 +1936,50 @@
         rerenderCurrentView();
       });
 
-      // Kindle tap zones (Tap & Turn modes)
+      // Gesture guard timestamps to keep pinch/drag releases from firing accidental taps
+      let suppressClickUntil = 0;
+      const pinch = {
+        active: false,
+        isCommitting: false,
+        cooldownUntil: 0,
+        startDist: 0,
+        startZoom: 1,
+        currentZoom: 1,
+        startClientX: 0,
+        startClientY: 0,
+        lastClientX: 0,
+        lastClientY: 0,
+        originX: 0,
+        originY: 0,
+        relX: 0.5,
+        relY: 0.5,
+        pageNum: null,
+        pageRelY: 0,
+        target: null,
+        container: null
+      };
+
+      const clamp01 = (v) => Math.max(0, Math.min(1, v));
+      const touchDist = (a, b) => Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY);
+      const touchMid = (a, b) => ({ x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2 });
+      const isOnScrollbar = (container, clientX, clientY) => {
+        const rect = container.getBoundingClientRect();
+        return clientX >= rect.left + container.clientWidth || clientY >= rect.top + container.clientHeight;
+      };
+      const clearPinchStyles = () => {
+        if (pinch.target) {
+          pinch.target.style.transform = "";
+          pinch.target.style.transformOrigin = "";
+          pinch.target.style.willChange = "";
+        }
+        if (pinch.container) {
+          pinch.container.style.overflow = "";
+        }
+      };
+
+      // Kindle tap zones (active when fit-to-screen in Tap & Turn modes)
       el.tapZones.addEventListener("click", (e) => {
+        if (Date.now() < pinch.cooldownUntil) return;
         const zone = e.target.closest("[data-action]");
         if (!zone) return;
         const action = zone.dataset.action;
@@ -1927,25 +1991,231 @@
         }
       });
 
+      // Desktop click-and-drag panning + stationary tap navigation when zoomed in
+      const drag = { active: false, pointerId: null, startX: 0, startY: 0, startLeft: 0, startTop: 0, moved: false };
+      el.pageDeck.addEventListener("pointerdown", (e) => {
+        if (state.mode === "scroll" || state.zoom <= 1.01) return;
+        if (e.pointerType !== "mouse" || e.button !== 0) return;
+        if (isOnScrollbar(el.pageDeck, e.clientX, e.clientY)) return;
+        drag.active = true;
+        drag.pointerId = e.pointerId;
+        drag.startX = e.clientX;
+        drag.startY = e.clientY;
+        drag.startLeft = el.pageDeck.scrollLeft;
+        drag.startTop = el.pageDeck.scrollTop;
+        drag.moved = false;
+      });
+
+      el.pageDeck.addEventListener("pointermove", (e) => {
+        if (!drag.active || e.pointerId !== drag.pointerId) return;
+        const dx = e.clientX - drag.startX;
+        const dy = e.clientY - drag.startY;
+        if (!drag.moved && Math.hypot(dx, dy) > 4) {
+          drag.moved = true;
+          el.pageDeck.classList.add("is-dragging");
+          try { el.pageDeck.setPointerCapture(e.pointerId); } catch {}
+        }
+        if (drag.moved) {
+          el.pageDeck.scrollLeft = drag.startLeft - dx;
+          el.pageDeck.scrollTop = drag.startTop - dy;
+        }
+      });
+
+      const endMouseDrag = (e) => {
+        if (!drag.active || e.pointerId !== drag.pointerId) return;
+        if (drag.moved) suppressClickUntil = Date.now() + 180;
+        drag.active = false;
+        drag.moved = false;
+        el.pageDeck.classList.remove("is-dragging");
+        try {
+          if (el.pageDeck.hasPointerCapture(e.pointerId)) el.pageDeck.releasePointerCapture(e.pointerId);
+        } catch {}
+      };
+      el.pageDeck.addEventListener("pointerup", endMouseDrag);
+      el.pageDeck.addEventListener("pointercancel", endMouseDrag);
+
+      // Stationary taps while zoomed still turn pages (edges) or toggle menu (center)
+      el.pageDeck.addEventListener("click", (e) => {
+        if (state.mode === "scroll" || state.zoom <= 1.01) return;
+        if (Date.now() < suppressClickUntil || Date.now() < pinch.cooldownUntil) return;
+        if (isOnScrollbar(el.pageDeck, e.clientX, e.clientY)) return;
+        const rect = el.pageDeck.getBoundingClientRect();
+        const ratio = (e.clientX - rect.left) / Math.max(1, el.pageDeck.clientWidth);
+        if (ratio < 0.28) goToPage(state.pageNum - 1);
+        else if (ratio > 0.72) goToPage(state.pageNum + 1);
+        else {
+          state.hudVisible = !state.hudVisible;
+          updateControlUI();
+        }
+      });
+
       // Scroll mode center tap toggles top chrome
       el.scrollStack.addEventListener("click", (e) => {
         if (state.mode !== "scroll") return;
+        if (Date.now() < pinch.cooldownUntil) return;
         if (e.target.closest("button, input, a")) return;
         state.hudVisible = !state.hudVisible;
         updateControlUI();
       });
 
-      // Touch horizontal swipe support for Tap & Turn modes (disabled when zoomed to allow panning)
+      // Prevent iOS Safari from stealing two-finger pinch to zoom the whole browser chrome
+      const preventSafariGesture = (e) => {
+        if (!el.readerView.classList.contains("hidden")) e.preventDefault();
+      };
+      el.readerStage.addEventListener("gesturestart", preventSafariGesture, { passive: false });
+      el.readerStage.addEventListener("gesturechange", preventSafariGesture, { passive: false });
+
+      // Mobile touch gestures: 2-finger pinch-to-zoom (all modes) + 1-finger page swipe (unzoomed)
       let touchStartX = 0, touchStartY = 0, touchActive = false;
       el.readerStage.addEventListener("touchstart", (e) => {
-        if (state.mode === "scroll" || state.zoom > 1.05 || e.touches.length !== 1) return;
+        if (!state.pdfDoc || state.isAnimating) return;
+
+        // Start 2-finger pinch-to-zoom
+        if (e.touches.length === 2 && !pinch.isCommitting) {
+          touchActive = false;
+          const dist = touchDist(e.touches[0], e.touches[1]);
+          if (dist < 10) return;
+
+          const mid = touchMid(e.touches[0], e.touches[1]);
+          const isScroll = state.mode === "scroll";
+          const target = isScroll ? el.scrollStack : el.sheetSlot;
+          const container = isScroll ? el.readerStage : el.pageDeck;
+          const tRect = target.getBoundingClientRect();
+
+          pinch.active = true;
+          pinch.startDist = dist;
+          pinch.startZoom = state.zoom;
+          pinch.currentZoom = state.zoom;
+          pinch.startClientX = mid.x;
+          pinch.startClientY = mid.y;
+          pinch.lastClientX = mid.x;
+          pinch.lastClientY = mid.y;
+          pinch.originX = Math.max(0, Math.min(tRect.width, mid.x - tRect.left));
+          pinch.originY = Math.max(0, Math.min(tRect.height, mid.y - tRect.top));
+          pinch.relX = clamp01(pinch.originX / Math.max(1, tRect.width));
+          pinch.relY = clamp01(pinch.originY / Math.max(1, tRect.height));
+          pinch.pageNum = null;
+          pinch.pageRelY = 0;
+          pinch.target = target;
+          pinch.container = container;
+
+          // Record exact page anchor for scroll mode so mixed-size PDFs stay pinned
+          if (isScroll && document.elementsFromPoint) {
+            const wrap = document.elementsFromPoint(mid.x, mid.y)
+              .find((n) => n.classList && n.classList.contains("scroll-page-wrap"));
+            if (wrap) {
+              const wRect = wrap.getBoundingClientRect();
+              pinch.pageNum = Number(wrap.dataset.page);
+              pinch.pageRelY = clamp01((mid.y - wRect.top) / Math.max(1, wRect.height));
+            }
+          }
+
+          target.style.willChange = "transform";
+          target.style.transformOrigin = `${pinch.originX}px ${pinch.originY}px`;
+          container.style.overflow = "hidden";
+          return;
+        }
+
+        // Track 1-finger horizontal swipe only when fit-to-screen in Tap/Turn mode
+        if (state.mode === "scroll" || state.zoom > 1.05 || e.touches.length !== 1 || pinch.active) {
+          touchActive = false;
+          return;
+        }
         touchStartX = e.touches[0].clientX;
         touchStartY = e.touches[0].clientY;
         touchActive = true;
       }, { passive: true });
 
+      el.readerStage.addEventListener("touchmove", (e) => {
+        if (!pinch.active || e.touches.length !== 2) return;
+        e.preventDefault();
+        const dist = touchDist(e.touches[0], e.touches[1]);
+        const mid = touchMid(e.touches[0], e.touches[1]);
+        const nextZoom = Math.max(0.75, Math.min(4, pinch.startZoom * (dist / pinch.startDist)));
+        const visualScale = nextZoom / pinch.startZoom;
+        const dx = mid.x - pinch.startClientX;
+        const dy = mid.y - pinch.startClientY;
+
+        pinch.currentZoom = nextZoom;
+        pinch.lastClientX = mid.x;
+        pinch.lastClientY = mid.y;
+        pinch.target.style.transform = `translate3d(${dx}px, ${dy}px, 0) scale(${visualScale})`;
+      }, { passive: false });
+
+      const finishPinch = async () => {
+        pinch.active = false;
+        pinch.cooldownUntil = Date.now() + 260;
+
+        let finalZoom = Math.round(pinch.currentZoom * 100) / 100;
+        if (finalZoom >= 0.94 && finalZoom <= 1.06) finalZoom = 1;
+
+        // If zoom barely changed, restore styles without re-rendering
+        if (Math.abs(finalZoom - pinch.startZoom) < 0.02) {
+          clearPinchStyles();
+          return;
+        }
+
+        const isScroll = state.mode === "scroll";
+        const cRect = pinch.container.getBoundingClientRect();
+        const vpX = pinch.lastClientX - cRect.left;
+        const vpY = pinch.lastClientY - cRect.top;
+        const anchor = {
+          relX: pinch.relX,
+          relY: pinch.relY,
+          pageNum: pinch.pageNum,
+          pageRelY: pinch.pageRelY,
+          vpX,
+          vpY
+        };
+
+        pinch.isCommitting = true;
+        state.zoom = finalZoom;
+        savePrefs();
+
+        try {
+          if (isScroll) {
+            clearPageCache();
+            updateControlUI();
+            await setupScrollMode(false);
+            clearPinchStyles();
+            if (anchor.pageNum) {
+              const w = el.scrollStack.querySelector(`[data-page="${anchor.pageNum}"]`);
+              if (w) el.readerStage.scrollTop = Math.max(0, w.offsetTop + anchor.pageRelY * w.offsetHeight - anchor.vpY);
+            } else {
+              el.readerStage.scrollTop = Math.max(0, anchor.relY * el.scrollStack.scrollHeight - anchor.vpY);
+            }
+            el.readerStage.scrollLeft = Math.max(0, anchor.relX * el.scrollStack.scrollWidth - anchor.vpX);
+          } else {
+            // Render sharp supersampled canvas first so there is zero flash when clearing transform
+            const entry = await renderPageToOffscreen(state.pageNum);
+            clearPinchStyles();
+            updateControlUI();
+            paintToCanvas(el.pageCanvas, entry);
+            if (finalZoom > 1.01) {
+              const targetLeft = el.sheetSlot.offsetLeft + anchor.relX * el.sheetSlot.offsetWidth - anchor.vpX;
+              const targetTop = el.sheetSlot.offsetTop + anchor.relY * el.sheetSlot.offsetHeight - anchor.vpY;
+              el.pageDeck.scrollLeft = Math.max(0, targetLeft);
+              el.pageDeck.scrollTop = Math.max(0, targetTop);
+            } else {
+              el.pageDeck.scrollLeft = 0;
+              el.pageDeck.scrollTop = 0;
+            }
+            prefetchNeighbors(state.pageNum);
+          }
+        } catch {
+          clearPinchStyles();
+          updateControlUI();
+        } finally {
+          pinch.isCommitting = false;
+        }
+      };
+
       el.readerStage.addEventListener("touchend", (e) => {
-        if (!touchActive || state.mode === "scroll") return;
+        if (pinch.active) {
+          if (e.touches.length < 2) finishPinch();
+          return;
+        }
+        if (!touchActive || state.mode === "scroll" || Date.now() < pinch.cooldownUntil) return;
         touchActive = false;
         const dx = e.changedTouches[0].clientX - touchStartX;
         const dy = e.changedTouches[0].clientY - touchStartY;
@@ -1953,6 +2223,11 @@
           if (dx < 0) goToPage(state.pageNum + 1);
           else goToPage(state.pageNum - 1);
         }
+      }, { passive: true });
+
+      el.readerStage.addEventListener("touchcancel", () => {
+        touchActive = false;
+        if (pinch.active) finishPinch();
       }, { passive: true });
 
       // Footer page-jump inline input (no prompt/alert dialogs)
@@ -2000,7 +2275,7 @@
       window.addEventListener("keydown", (e) => {
         if (el.readerView.classList.contains("hidden")) return;
         if (document.activeElement && /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName)) return;
-        if (e.key === "ArrowRight" || e.key === "PageDown" || (e.key === " " && state.mode !== "scroll")) {
+        if (e.key === "ArrowRight" || e.key === "PageDown" || (e.key === " " && state.mode !== "scroll" && state.zoom <= 1.01)) {
           e.preventDefault(); goToPage(state.pageNum + 1);
         } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
           e.preventDefault(); goToPage(state.pageNum - 1);
