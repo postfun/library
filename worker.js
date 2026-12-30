@@ -99,7 +99,7 @@ export default {
       renderPage({
         title: "Library — Sign In",
         heading: "PATRON LIBRARY",
-        body: "Sign in with an active Patreon membership to open the reading shelf.",
+        body: "Sign in with a free or paid Patreon membership to open the reading shelf.",
         ctaHref: "/auth/login",
         ctaText: "Log in with Patreon",
         secondaryHref: patreonUrl,
@@ -237,7 +237,7 @@ async function handleCallback(request, url, env) {
   const adminIds = parseCsvSet(env.ADMIN_PATREON_IDS);
   let allowed = Boolean(userId && adminIds.has(userId));
 
-  // Verify active patron status (plus optional tier or minimum pledge checks)
+  // Allow any campaign member (free or paid) unless tier or minimum pledge rules are set
   if (!allowed) {
     const campaignId = String(env.PATREON_CAMPAIGN_ID).trim();
     const included = Array.isArray(identity?.included) ? identity.included : [];
@@ -248,18 +248,25 @@ async function handleCallback(request, url, env) {
         String(item.relationships?.campaign?.data?.id || "") === campaignId
     );
 
-    if (member && member.attributes?.patron_status === "active_patron") {
-      allowed = true;
-
-      if (tierIds.size > 0) {
-        const entitled = member.relationships?.currently_entitled_tiers?.data || [];
-        allowed = entitled.some((t) => tierIds.has(String(t.id)));
-      }
-
+    if (member) {
       const minCents = Number(env.PATREON_MIN_CENTS || 0);
-      if (allowed && minCents > 0) {
-        const cents = Number(member.attributes?.currently_entitled_amount_cents || 0);
-        allowed = cents >= minCents;
+      const requiresPaid = tierIds.size > 0 || minCents > 0;
+
+      if (!requiresPaid) {
+        // Free members have patron_status: null; paid members have "active_patron"
+        allowed = true;
+      } else if (member.attributes?.patron_status === "active_patron") {
+        allowed = true;
+
+        if (tierIds.size > 0) {
+          const entitled = member.relationships?.currently_entitled_tiers?.data || [];
+          allowed = entitled.some((t) => tierIds.has(String(t.id)));
+        }
+
+        if (allowed && minCents > 0) {
+          const cents = Number(member.attributes?.currently_entitled_amount_cents || 0);
+          allowed = cents >= minCents;
+        }
       }
     }
   }
@@ -267,7 +274,7 @@ async function handleCallback(request, url, env) {
   if (!allowed) {
     return fail(
       "MEMBERSHIP REQUIRED",
-      "Your Patreon account does not have an active qualifying membership for this library.",
+      "Your Patreon account is not a member of this campaign yet. Join for free or paid on Patreon to open the library.",
       403,
       userId ? `Patreon User ID: ${userId}` : "",
       true
